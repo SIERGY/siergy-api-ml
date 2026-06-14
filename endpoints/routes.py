@@ -2,10 +2,12 @@ from flask import Blueprint, jsonify, request
 import joblib
 import pandas as pd
 import os
+import numpy as np
 
 api_bp = Blueprint("api", __name__)
 
 model = joblib.load(os.path.join(os.path.dirname(__file__), '../model/model_klasifikasi_padi.pkl'))
+# model = joblib.load(os.path.join(os.path.dirname(__file__), '../../model/model_klasifikasi_padi.pkl'))
 
 @api_bp.post('/api/prediksi')
 def prediksi_masa_tanam():
@@ -45,22 +47,88 @@ def prediksi_masa_tanam():
                 "kelembaban": lembab
             })
 
-        # LOGIK SUMMARY (KESIMPULAN)
+        # LOGIK SUMMARY (KESIMPULAN) 
         bulan_rekomendasi = [item['bulan'] for item in hasil_prediksi if item['status_padi'] == "DIREKOMENDASIKAN"]
         bulan_tidak = [item['bulan'] for item in hasil_prediksi if item['status_padi'] == "TIDAK DIREKOMENDASIKAN"]
 
+        pesan = ""
+        tips_mitigasi = []
+
         if len(bulan_rekomendasi) > 0:
-            pesan = f"Masa tanam PADI terbaik pada rentang waktu ini adalah bulan {', '.join(bulan_rekomendasi)}."
-            if len(bulan_tidak) > 0:
-                pesan += f" Sebaiknya hindari penanaman pada bulan {', '.join(bulan_tidak)} karena cuaca kurang ideal."
+            pesan = f"Secara klimatologi alami, fasa tanam PADI terbaik adalah bulan {', '.join(bulan_rekomendasi)}."
         else:
-            pesan = "Tidak ada bulan yang direkomendasikan untuk menanam Padi pada rentang waktu yang Anda pilih. Pertimbangkan untuk rotasi ke tanaman palawija."
+            pesan = "Tidak ada bulan yang ideal secara alami untuk menanam Padi pada rentang waktu ini."
+
+        if len(bulan_tidak) > 0:
+            pesan += f" Untuk bulan {', '.join(bulan_tidak)} berstatus Tidak Direkomendasikan oleh model ML."
+            
+            for iklim in data_iklim:
+                if iklim.get('bulan') in bulan_tidak:
+                    nama_bulan = iklim.get('bulan')
+                    suhu = iklim.get('suhu')
+                    lembab = iklim.get('kelembaban')
+                    ch_alami = iklim.get('curah_hujan')
+                    
+                    max_sim_steps = 150
+                    
+                    arr_rainfall = np.linspace(ch_alami, ch_alami + max_sim_steps, max_sim_steps)
+                    arr_N = np.linspace(N, max(40, N - (max_sim_steps * 0.5)), max_sim_steps)
+                    
+                    matrix_sim = np.zeros((max_sim_steps, 7))
+                    matrix_sim[:, 0] = arr_N
+                    matrix_sim[:, 1] = P
+                    matrix_sim[:, 2] = K
+                    matrix_sim[:, 3] = suhu
+                    matrix_sim[:, 4] = lembab
+                    matrix_sim[:, 5] = ph
+                    matrix_sim[:, 6] = arr_rainfall
+                    
+                    # Konversi ke DataFrame SEKALI SAJA untuk dilempar ke model
+                    sim_df = pd.DataFrame(
+                        matrix_sim, 
+                        columns=['N', 'P', 'K', 'temperature', 'humidity', 'ph', 'rainfall']
+                    )
+                    
+                    # Tembak model ML untuk memprediksi 150 skenario sekaligus dalam 1 milidetik
+                    all_predictions = model.predict(sim_df)
+                    
+                    # Cari indeks baris pertama yang berhasil diubah statusnya menjadi "DIREKOMENDASIKAN"
+                    match_indices = np.where(all_predictions == "Direkomendasikan")[0]
+                    
+                    if len(match_indices) > 0:
+                        best_idx = match_indices[0] # Ambil skenario penambahan paling minimal
+                        
+                        found_rainfall = arr_rainfall[best_idx]
+                        found_N = arr_N[best_idx]
+                        
+                        defisit_air_mm = found_rainfall - ch_alami
+                        pompa_kubik = defisit_air_mm * 10
+                        persen_reduksi_urea = round(((N - found_N) / N) * 100) if N > 0 else 0
+                        
+                        tips_mitigasi.append({
+                            "bulan": nama_bulan,
+                            "defisit_air_mm": round(defisit_air_mm, 2),
+                            "pompa_mandiri_kubik_per_ha": round(pompa_kubik, 2),
+                            "reduksi_pupuk_nitrogen_persen": persen_reduksi_urea,
+                            "narasi_solusi": (
+                                f"Pada bulan {nama_bulan}, model ML menemukan bahwa kondisi cuaca yang awalnya tidak ideal dapat diubah statusnya "
+                                f"menjadi LAYAK TANAM PADI jika dilakukan intervensi penambahan irigasi mandiri sebesar {round(defisit_air_mm, 2)} mm "
+                                f"(setara ~{round(pompa_kubik, 2)} m³/Ha) untuk melarutkan media tanah, serta membatasi penggunaan "
+                                f"pupuk Nitrogen sebesar {persen_reduksi_urea}% dari dosis normal agar mencapai zona aman pertumbuhan."
+                            )
+                        })
+                    else:
+                        tips_mitigasi.append({
+                            "bulan": nama_bulan,
+                            "narasi_solusi": f"Untuk bulan {nama_bulan}, model mendeteksi cuaca terlalu ekstrem sehingga disarankan lahan diistirahatkan."
+                        })
 
         summary = {
             "total_bulan_dicek": len(hasil_prediksi),
             "rekomendasi": bulan_rekomendasi,
             "tidak_direkomendasikan": bulan_tidak,
-            "pesan": pesan
+            "pesan": pesan,
+            "solusi_intervensi_padi": tips_mitigasi
         }
 
         return jsonify({
@@ -82,6 +150,7 @@ def prediksi_masa_tanam():
 # import requests
 # import os
 # import tempfile
+# import numpy as np
 
 # api_bp = Blueprint("api", __name__)
 
@@ -152,22 +221,88 @@ def prediksi_masa_tanam():
 #                 "kelembaban": lembab
 #             })
 
-#         # SUMMARY
+#         # LOGIK SUMMARY (KESIMPULAN) 
 #         bulan_rekomendasi = [item['bulan'] for item in hasil_prediksi if item['status_padi'] == "DIREKOMENDASIKAN"]
 #         bulan_tidak = [item['bulan'] for item in hasil_prediksi if item['status_padi'] == "TIDAK DIREKOMENDASIKAN"]
 
+#         pesan = ""
+#         tips_mitigasi = []
+
 #         if len(bulan_rekomendasi) > 0:
-#             pesan = f"Masa tanam PADI terbaik pada rentang waktu ini adalah bulan {', '.join(bulan_rekomendasi)}."
-#             if len(bulan_tidak) > 0:
-#                 pesan += f" Sebaiknya hindari penanaman pada bulan {', '.join(bulan_tidak)} karena cuaca kurang ideal."
+#             pesan = f"Secara klimatologi alami, fasa tanam PADI terbaik adalah bulan {', '.join(bulan_rekomendasi)}."
 #         else:
-#             pesan = "Tidak ada bulan yang direkomendasikan untuk menanam Padi pada rentang waktu yang Anda pilih. Pertimbangkan untuk rotasi ke tanaman palawija."
+#             pesan = "Tidak ada bulan yang ideal secara alami untuk menanam Padi pada rentang waktu ini."
+
+#         if len(bulan_tidak) > 0:
+#             pesan += f" Untuk bulan {', '.join(bulan_tidak)} berstatus Tidak Direkomendasikan oleh model ML."
+            
+#             for iklim in data_iklim:
+#                 if iklim.get('bulan') in bulan_tidak:
+#                     nama_bulan = iklim.get('bulan')
+#                     suhu = iklim.get('suhu')
+#                     lembab = iklim.get('kelembaban')
+#                     ch_alami = iklim.get('curah_hujan')
+                    
+#                     max_sim_steps = 150
+                    
+#                     arr_rainfall = np.linspace(ch_alami, ch_alami + max_sim_steps, max_sim_steps)
+#                     arr_N = np.linspace(N, max(40, N - (max_sim_steps * 0.5)), max_sim_steps)
+                    
+#                     matrix_sim = np.zeros((max_sim_steps, 7))
+#                     matrix_sim[:, 0] = arr_N
+#                     matrix_sim[:, 1] = P
+#                     matrix_sim[:, 2] = K
+#                     matrix_sim[:, 3] = suhu
+#                     matrix_sim[:, 4] = lembab
+#                     matrix_sim[:, 5] = ph
+#                     matrix_sim[:, 6] = arr_rainfall
+                    
+#                     # Konversi ke DataFrame SEKALI SAJA untuk dilempar ke model
+#                     sim_df = pd.DataFrame(
+#                         matrix_sim, 
+#                         columns=['N', 'P', 'K', 'temperature', 'humidity', 'ph', 'rainfall']
+#                     )
+                    
+#                     # Tembak model ML untuk memprediksi 150 skenario sekaligus dalam 1 milidetik
+#                     all_predictions = model.predict(sim_df)
+                    
+#                     # Cari indeks baris pertama yang berhasil diubah statusnya menjadi "DIREKOMENDASIKAN"
+#                     match_indices = np.where(all_predictions == "Direkomendasikan")[0]
+                    
+#                     if len(match_indices) > 0:
+#                         best_idx = match_indices[0] # Ambil skenario penambahan paling minimal
+                        
+#                         found_rainfall = arr_rainfall[best_idx]
+#                         found_N = arr_N[best_idx]
+                        
+#                         defisit_air_mm = found_rainfall - ch_alami
+#                         pompa_kubik = defisit_air_mm * 10
+#                         persen_reduksi_urea = round(((N - found_N) / N) * 100) if N > 0 else 0
+                        
+#                         tips_mitigasi.append({
+#                             "bulan": nama_bulan,
+#                             "defisit_air_mm": round(defisit_air_mm, 2),
+#                             "pompa_mandiri_kubik_per_ha": round(pompa_kubik, 2),
+#                             "reduksi_pupuk_nitrogen_persen": persen_reduksi_urea,
+#                             "narasi_solusi": (
+#                                 f"Pada bulan {nama_bulan}, model ML menemukan bahwa kondisi cuaca yang awalnya tidak ideal dapat diubah statusnya "
+#                                 f"menjadi LAYAK TANAM PADI jika dilakukan intervensi penambahan irigasi mandiri sebesar {round(defisit_air_mm, 2)} mm "
+#                                 f"(setara ~{round(pompa_kubik, 2)} m³/Ha) untuk melarutkan media tanah, serta membatasi penggunaan "
+#                                 f"pupuk Nitrogen sebesar {persen_reduksi_urea}% dari dosis normal agar mencapai zona aman pertumbuhan."
+#                             )
+#                         })
+#                     else:
+#                         tips_mitigasi.append({
+#                             "bulan": nama_bulan,
+#                             "narasi_solusi": f"Untuk bulan {nama_bulan}, model mendeteksi cuaca terlalu ekstrem sehingga disarankan lahan diistirahatkan."
+#                         })
 
 #         summary = {
 #             "total_bulan_dicek": len(hasil_prediksi),
 #             "rekomendasi": bulan_rekomendasi,
 #             "tidak_direkomendasikan": bulan_tidak,
-#             "pesan": pesan
+#             "pesan": pesan,
+#             "solusi_intervensi_padi": tips_mitigasi
 #         }
 
 #         return jsonify({
